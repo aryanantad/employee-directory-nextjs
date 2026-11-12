@@ -3,8 +3,10 @@ import LogoutButton from "./LogoutButton";
 import EmployeeForm from "./EmployeeForm";
 import EmployeeList from "./EmployeeList";
 import AttendanceLeavePanel from "./components/AttendanceLeavePanel";
+import HRDocumentManager from "./components/HRDocumentManager";
+import FloatingAIChat from "./components/FloatingAIChat";
 
-import { Suspense } from "react";
+import { Suspense, type ReactNode } from "react";
 import { connection } from "next/server";
 import { redirect } from "next/navigation";
 import { cookies } from "next/headers";
@@ -21,6 +23,95 @@ type Employee = {
 const EMPLOYEE_SERVICE_URL = (
   process.env.EMPLOYEE_SERVICE_URL || "http://localhost:4002"
 ).replace(/\/$/, "");
+
+/* ---------- Icons (display only) ---------- */
+
+function SvgIcon({ children }: { children: ReactNode }) {
+  return (
+    <svg
+      width={18}
+      height={18}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      {children}
+    </svg>
+  );
+}
+
+const IconDashboard = () => (
+  <SvgIcon>
+    <rect x="3" y="3" width="7" height="9" rx="1.5" />
+    <rect x="14" y="3" width="7" height="5" rx="1.5" />
+    <rect x="14" y="12" width="7" height="9" rx="1.5" />
+    <rect x="3" y="16" width="7" height="5" rx="1.5" />
+  </SvgIcon>
+);
+
+const IconUsers = () => (
+  <SvgIcon>
+    <circle cx="9" cy="8" r="3.5" />
+    <path d="M2.5 20c0-3.5 3-6 6.5-6s6.5 2.5 6.5 6" />
+    <path d="M16 4.5a3.5 3.5 0 0 1 0 7M18 14c2 .7 3.5 2.6 3.5 5" />
+  </SvgIcon>
+);
+
+const IconUserPlus = () => (
+  <SvgIcon>
+    <circle cx="10" cy="8" r="3.5" />
+    <path d="M3 20c0-3.5 3-6 7-6s7 2.5 7 6" />
+    <path d="M19 8v6m-3-3h6" />
+  </SvgIcon>
+);
+
+const IconFile = () => (
+  <SvgIcon>
+    <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
+    <path d="M14 3v5h5M9 13h6M9 17h6" />
+  </SvgIcon>
+);
+
+const IconClock = () => (
+  <SvgIcon>
+    <circle cx="12" cy="12" r="9" />
+    <path d="M12 7v5l3 2" />
+  </SvgIcon>
+);
+
+const IconCalendar = () => (
+  <SvgIcon>
+    <rect x="3" y="5" width="18" height="16" rx="2" />
+    <path d="M3 10h18M8 3v4m8-4v4" />
+  </SvgIcon>
+);
+
+const IconSparkle = () => (
+  <SvgIcon>
+    <path d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z" />
+    <path d="M19 16v4m-2-2h4" />
+  </SvgIcon>
+);
+
+const IconTeams = () => (
+  <SvgIcon>
+    <circle cx="12" cy="8" r="3.5" />
+    <circle cx="5" cy="10" r="2.5" />
+    <circle cx="19" cy="10" r="2.5" />
+    <path d="M6 20c0-3 2.7-5 6-5s6 2 6 5" />
+  </SvgIcon>
+);
+
+const IconPlus = () => (
+  <SvgIcon>
+    <path d="M12 5v14M5 12h14" />
+  </SvgIcon>
+);
 
 async function EmployeeDirectory() {
   await connection();
@@ -83,9 +174,15 @@ async function EmployeeDirectory() {
     }
 
     if (response.status === 401) {
-      console.error("Employee Service rejected authentication.");
-      redirect("/login");
-    }
+  const errorBody = await response.text();
+
+  console.error(
+    "EMPLOYEE SERVICE AUTHENTICATION FAILURE:",
+    errorBody
+  );
+
+  redirect("/login");
+}
 
     if (response.status === 403) {
       const errorBody = await response.text();
@@ -162,37 +259,63 @@ async function EmployeeDirectory() {
 
         <nav className="directory-nav" aria-label="Directory navigation">
           <a href="#directory-home" className="active" aria-current="page">
-            <span aria-hidden="true">▦</span>
+            <span aria-hidden="true">
+              <IconDashboard />
+            </span>
             <span>Dashboard</span>
           </a>
 
           {isHR && (
             <>
               <a href="#employee-list">
-                <span aria-hidden="true">♙</span>
+                <span aria-hidden="true">
+                  <IconUsers />
+                </span>
                 <span>Employee Directory</span>
               </a>
 
               <a href="#employee-form">
-                <span aria-hidden="true">＋</span>
+                <span aria-hidden="true">
+                  <IconUserPlus />
+                </span>
                 <span>Add Employee</span>
+              </a>
+
+              <a href="#policy-documents">
+                <span aria-hidden="true">
+                  <IconFile />
+                </span>
+                <span>Policy Documents</span>
               </a>
             </>
           )}
 
           <a href="#attendance">
-            <span aria-hidden="true">◷</span>
+            <span aria-hidden="true">
+              <IconClock />
+            </span>
             <span>Attendance</span>
           </a>
 
           <a href="#leave-management">
-            <span aria-hidden="true">▤</span>
+            <span aria-hidden="true">
+              <IconCalendar />
+            </span>
             <span>Leave Management</span>
+          </a>
+
+          <a href="#chatbot-launcher">
+            <span aria-hidden="true">
+              <IconSparkle />
+            </span>
+            <span>HR Policy Assistant</span>
           </a>
 
           {canViewTeams && (
             <a href="/teams">
-              <span aria-hidden="true">♧</span>
+              <span aria-hidden="true">
+                <IconTeams />
+              </span>
               <span>Teams</span>
             </a>
           )}
@@ -240,7 +363,7 @@ async function EmployeeDirectory() {
           {isHR && (
             <div className="directory-header-actions">
               <a href="#employee-form" className="directory-button">
-                <span aria-hidden="true">＋</span>
+                <IconPlus />
                 Add Employee
               </a>
             </div>
@@ -255,7 +378,7 @@ async function EmployeeDirectory() {
                   Total employees
                 </span>
                 <span className="directory-stat-icon" aria-hidden="true">
-                  ♙
+                  <IconUsers />
                 </span>
               </div>
 
@@ -273,7 +396,7 @@ async function EmployeeDirectory() {
             <div className="directory-stat-top">
               <span className="directory-stat-label">Attendance</span>
               <span className="directory-stat-icon" aria-hidden="true">
-                ◷
+                <IconClock />
               </span>
             </div>
 
@@ -292,7 +415,7 @@ async function EmployeeDirectory() {
                 Leave management
               </span>
               <span className="directory-stat-icon" aria-hidden="true">
-                ▤
+                <IconCalendar />
               </span>
             </div>
 
@@ -362,6 +485,9 @@ async function EmployeeDirectory() {
 
               <EmployeeList employees={employees} />
             </section>
+
+            {/* HR-only policy document management */}
+            <HRDocumentManager />
           </>
         )}
 
@@ -370,6 +496,9 @@ async function EmployeeDirectory() {
           <span>Team workspace</span>
         </footer>
       </main>
+
+      {/* Floating AI chatbot - available to all authenticated roles */}
+      <FloatingAIChat />
     </div>
   );
 }

@@ -1,3 +1,4 @@
+
 import "dotenv/config";
 import express, {
   type Request,
@@ -66,7 +67,6 @@ function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
 
-// Safely converts Express route parameters into a string.
 function getRouteParam(
   value: string | string[] | undefined,
 ): string {
@@ -223,30 +223,15 @@ async function requireAuth(
       algorithms: ["HS256"],
       issuer: JWT_ISSUER,
     });
-    if (typeof decoded !== "string") {
-  console.log("JWT CLAIM DIAGNOSTICS:", {
-  decodedIsString: typeof decoded === "string",
-  hasSubject: typeof decoded !== "string" && typeof decoded.sub === "string",
-  hasEmail: typeof decoded !== "string" && typeof decoded.email === "string",
-  hasSessionId: typeof decoded !== "string" && typeof decoded.sid === "string",
-  hasRole: typeof decoded !== "string" && typeof decoded.role === "string",
-  hasSessionIdValue: typeof decoded !== "string" && Boolean(decoded.sid),
-  subjectMatchesEmail:
-    typeof decoded !== "string" &&
-    typeof decoded.sub === "string" &&
-    typeof decoded.email === "string" &&
-    normalizeEmail(decoded.sub) === normalizeEmail(decoded.email),
-});
-}
 
     if (
-  typeof decoded === "string" ||
-  typeof decoded.sub !== "string" ||
-  typeof decoded.email !== "string" ||
-  typeof decoded.sid !== "string" ||
-  !decoded.sid ||
-  normalizeEmail(decoded.sub) !== normalizeEmail(decoded.email)
-) {
+      typeof decoded === "string" ||
+      typeof decoded.sub !== "string" ||
+      typeof decoded.email !== "string" ||
+      typeof decoded.sid !== "string" ||
+      !decoded.sid ||
+      normalizeEmail(decoded.sub) !== normalizeEmail(decoded.email)
+    ) {
       res.status(401).json({
         message: "Invalid authentication token.",
       });
@@ -712,12 +697,111 @@ app.get(
     try {
       const where = await getEmployeeAccessWhere(req.user!);
 
+      // Explicit type prevents the connection fingerprint assignment error.
+      let connectionFingerprint: {
+        host: string;
+        port: string;
+        database: string;
+        schema: string;
+        sslmode: string;
+        pgbouncer: string;
+        connection_limit: string;
+        pool_timeout: string;
+        parameterNames: string[];
+      } = {
+        host: "DATABASE_URL not available",
+        port: "default",
+        database: "unknown",
+        schema: "(default)",
+        sslmode: "(default)",
+        pgbouncer: "(default)",
+        connection_limit: "(default)",
+        pool_timeout: "(default)",
+        parameterNames: [],
+      };
+
+      try {
+        const connectionString = process.env.DATABASE_URL;
+
+        if (connectionString) {
+          const connection = new URL(connectionString);
+
+          connectionFingerprint = {
+            host: connection.hostname,
+            port: connection.port || "default",
+            database: connection.pathname,
+            schema: connection.searchParams.get("schema") || "(default)",
+            sslmode: connection.searchParams.get("sslmode") || "(default)",
+            pgbouncer: connection.searchParams.get("pgbouncer") || "(default)",
+            connection_limit:
+              connection.searchParams.get("connection_limit") || "(default)",
+            pool_timeout:
+              connection.searchParams.get("pool_timeout") || "(default)",
+            parameterNames: [...connection.searchParams.keys()],
+          };
+        }
+      } catch {
+        console.error("Could not parse the server DATABASE_URL.");
+      }
+
+      console.log(
+        "RUNNING SERVER CONNECTION FINGERPRINT:",
+        connectionFingerprint,
+      );
+
+      const dbDiagnostic = await prisma.$queryRaw<
+        {
+          database_name: string;
+          schema_name: string;
+          database_user: string;
+          server_address: string | null;
+          server_port: number;
+          search_path: string;
+          active_schemas: string[];
+          has_department: boolean;
+        }[]
+      >`
+        SELECT
+          current_database() AS database_name,
+          current_schema() AS schema_name,
+          current_user AS database_user,
+          inet_server_addr()::text AS server_address,
+          inet_server_port() AS server_port,
+          current_setting('search_path') AS search_path,
+          current_schemas(true) AS active_schemas,
+          EXISTS (
+            SELECT 1
+            FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = 'employee'
+              AND column_name = 'department'
+          ) AS has_department
+      `;
+
+      console.log(
+        "EMPLOYEE SERVICE DATABASE DIAGNOSTICS:",
+        dbDiagnostic,
+      );
+
+      console.log("EMPLOYEE SERVICE REQUEST:", {
+        email: req.user!.email,
+        role: req.user!.role,
+        accessWhere: where,
+        processWorkingDirectory: process.cwd(),
+        processId: process.pid,
+      });
+
       const employees = await prisma.employee.findMany({
         where,
         orderBy: {
           id: "asc",
         },
       });
+
+      console.log(
+        "Employee records fetched successfully:",
+        employees.length,
+      );
 
       res.json(employees);
     } catch (error) {
@@ -777,7 +861,7 @@ app.get(
   },
 );
 
-// HR creates employee record and application role assignment together.
+// HR creates employee, role assignment, and onboarding checklist.
 app.post(
   "/api/employees",
   requireAuth,
@@ -791,6 +875,8 @@ app.post(
       managerId,
       phoneNumber,
       gender,
+      department,
+      joiningDate,
     } = req.body ?? {};
 
     if (
@@ -804,7 +890,6 @@ app.post(
       res.status(400).json({
         message: "Name, job title, and a valid email are required.",
       });
-
       return;
     }
 
@@ -812,7 +897,6 @@ app.post(
       res.status(400).json({
         message: "Access role must be employee, manager, or hr.",
       });
-
       return;
     }
 
@@ -824,8 +908,60 @@ app.post(
       res.status(400).json({
         message: "Manager ID must be a positive integer or null.",
       });
-
       return;
+    }
+
+    if (
+      department !== undefined &&
+      department !== null &&
+      typeof department !== "string"
+    ) {
+      res.status(400).json({
+        message: "Department must be a string or null.",
+      });
+      return;
+    }
+
+    if (
+      phoneNumber !== undefined &&
+      phoneNumber !== null &&
+      typeof phoneNumber !== "string"
+    ) {
+      res.status(400).json({
+        message: "Phone number must be a string or null.",
+      });
+      return;
+    }
+
+    if (
+      gender !== undefined &&
+      gender !== null &&
+      typeof gender !== "string"
+    ) {
+      res.status(400).json({
+        message: "Gender must be a string or null.",
+      });
+      return;
+    }
+
+    let parsedJoiningDate: Date | null = null;
+
+    if (
+      joiningDate !== undefined &&
+      joiningDate !== null &&
+      joiningDate !== ""
+    ) {
+      if (
+        typeof joiningDate !== "string" ||
+        !isValidCalendarDate(joiningDate)
+      ) {
+        res.status(400).json({
+          message: "Please provide a valid joining date in YYYY-MM-DD format.",
+        });
+        return;
+      }
+
+      parsedJoiningDate = dateOnly(joiningDate);
     }
 
     const normalizedEmail = normalizeEmail(email);
@@ -847,7 +983,6 @@ app.post(
           res.status(400).json({
             message: "The selected manager does not exist or is inactive.",
           });
-
           return;
         }
 
@@ -863,12 +998,64 @@ app.post(
 
         if (managerAssignment?.role !== "manager") {
           res.status(400).json({
-            message: "The selected employee does not have the manager access role.",
+            message:
+              "The selected employee does not have the manager access role.",
           });
-
           return;
         }
       }
+
+      const defaultTasks = [
+        {
+          title: "Submit personal information",
+          description: "Review and provide your personal information.",
+          assignedToRole: "employee",
+          sortOrder: 1,
+        },
+        {
+          title: "Upload identity documents",
+          description: "Submit the required identity documents.",
+          assignedToRole: "employee",
+          sortOrder: 2,
+        },
+        {
+          title: "Submit educational certificates",
+          description: "Provide your educational qualification certificates.",
+          assignedToRole: "employee",
+          sortOrder: 3,
+        },
+        {
+          title: "Review offer letter",
+          description: "Review the offer letter and confirm its details.",
+          assignedToRole: "employee",
+          sortOrder: 4,
+        },
+        {
+          title: "Verify employee documents",
+          description: "HR must review and verify submitted documents.",
+          assignedToRole: "hr",
+          sortOrder: 5,
+        },
+        {
+          title: "Assign reporting manager",
+          description: "Confirm the employee's reporting manager.",
+          assignedToRole: "hr",
+          sortOrder: 6,
+        },
+        {
+          title: "Acknowledge company policies",
+          description: "Read and acknowledge the applicable company policies.",
+          assignedToRole: "employee",
+          sortOrder: 7,
+        },
+        {
+          title: "Complete onboarding",
+          description:
+            "HR confirms that all required onboarding steps are complete.",
+          assignedToRole: "hr",
+          sortOrder: 8,
+        },
+      ];
 
       const result = await prisma.$transaction(async (tx) => {
         const employee = await tx.employee.create({
@@ -885,6 +1072,11 @@ app.post(
               typeof gender === "string"
                 ? gender.trim() || null
                 : null,
+            department:
+              typeof department === "string"
+                ? department.trim() || null
+                : null,
+            joiningDate: parsedJoiningDate,
           },
         });
 
@@ -901,20 +1093,42 @@ app.post(
           },
         });
 
-        return employee;
+        const onboarding = await tx.onboarding.create({
+          data: {
+            employeeId: employee.id,
+            status: "pending",
+            tasks: {
+              create: defaultTasks,
+            },
+          },
+          include: {
+            tasks: {
+              orderBy: {
+                sortOrder: "asc",
+              },
+            },
+          },
+        });
+
+        return {
+          employee,
+          onboarding,
+        };
       });
 
       res.status(201).json({
-        message: "Employee created and access role assigned successfully.",
-        employee: result,
+        message:
+          "Employee created, access role assigned, and onboarding checklist generated successfully.",
+        employee: result.employee,
+        onboarding: result.onboarding,
         accessRole,
       });
     } catch (error) {
       if (isPrismaError(error, "P2002")) {
         res.status(409).json({
-          message: "An employee or role assignment already exists for this email.",
+          message:
+            "An employee or role assignment already exists for this email.",
         });
-
         return;
       }
 
@@ -992,7 +1206,6 @@ app.put(
           res.status(404).json({
             message: "Employee not found.",
           });
-
           return;
         }
 
@@ -2971,7 +3184,8 @@ app.patch(
 
       if (!reportee) {
         res.status(403).json({
-          message: "You can only review leave requests from your direct reportees.",
+          message:
+            "You can only review leave requests from your direct reportees.",
         });
 
         return;

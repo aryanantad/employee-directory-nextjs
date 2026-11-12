@@ -284,9 +284,9 @@ export default function LoginPage() {
             </div>
 
             <div className="login-form-heading">
-              <span className="login-eyebrow">
-                {otpSent ? "Email verification" : "Welcome"}
-              </span>
+              {otpSent && (
+                <span className="login-eyebrow">Email verification</span>
+              )}
 
               <h2>
                 {otpSent ? "Check your inbox" : "Welcome back"}
@@ -439,10 +439,6 @@ export default function LoginPage() {
               </span>
             </div>
 
-            <div className="login-bottom">
-              <span>Employee Directory</span>
-              <span>Secure access</span>
-            </div>
           </div>
         </section>
       </div>
