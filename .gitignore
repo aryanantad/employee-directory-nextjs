@@ -1,6 +1,7 @@
+
 # See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
 
-# dependencies
+# Dependencies
 /node_modules
 /.pnp
 .pnp.*
@@ -10,71 +11,137 @@
 !.yarn/releases
 !.yarn/versions
 
-# testing
+# Testing
 /coverage
 
-# next.js
+# Next.js
 /.next/
 /out/
 
-# production
+# Production
 /build
 
-# misc
+# Miscellaneous
 .DS_Store
 *.pem
 
-# debug
+# Debug logs
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
-# env files (can opt-in for committing if needed)
+# Environment files and secrets
 .env*
+/employee-microservices/**/.env
+/employee-microservices/**/.env.*
 
-# vercel
+# Vercel
 .vercel
 
-# typescript
+# TypeScript
 *.tsbuildinfo
 next-env.d.ts
 
+# Generated Prisma files
 /app/generated/prisma
+/employee-microservices/**/src/generated/prisma/
 
-# Local SQLite database
+# Local SQLite databases
 /prisma/dev.db
 /prisma/dev.db-journal
 /prisma/dev.db-wal
 /prisma/dev.db-shm
 
-
 # Local SQLite migration backups
 /prisma/migrations-sqlite/
 /prisma/migrations-sqlite-backup/
 
-# Employee microservices - local dependencies and secrets
+# Employee microservices - local dependencies and build output
 /employee-microservices/**/node_modules/
-/employee-microservices/**/.env
-/employee-microservices/**/.env.*
 /employee-microservices/**/dist/
-/employee-microservices/**/src/generated/prisma/
 
+# Private employee uploads - NEVER commit
+/employee-microservices/employee-service/uploads/
+/employee-microservices/employee-service/private-onboarding-documents/
+/profile-picture-backup/
 
 # Local backup files
-/app/api/employees/route.ts.backup
-
-# Local database backups
-*.dump
 *.backup
+*.backup-*
 *.before-pull
+*.before-onboarding*
+*.before-private-onboarding*
+*.before-ocr*
+/app/globals.css.backup-*
 
-# Local uploaded files and backup artifacts
-/employee-microservices/employee-service/uploads/
-/profile-picture-backup/
+# Local test documents
+/employee-microservices/employee-service/sample.pdf
+
+# Local database inspection and debugging scripts
+/check-*.cjs
+/check-*.sql
+/inspect-*.cjs
+/inspect-*.ts
+/compare-migration-versions.cjs
+/recover-onboarding-migrations.cjs
+/restore-verified-migrations.cjs
+/test-bom-checksums.cjs
+/verify-*.cjs
+/verify-*.ts
+
 # Python virtual environments and generated files
 **/venv/
 **/.venv/
 **/__pycache__/
 **/.pytest_cache/
 **/*.py[cod]
+
+# Local database backup
+/employee-directory-backup.dump
+
+# Migration recovery backups
+/migration-recovery-backup-20261207/
+
+# Local database inspection scripts
+**/check-*.cjs
+**/check-*.ts
+**/inspect-*.cjs
+**/inspect-*.ts
+**/test-db-connection.ts
+**/test-onboarding-ocr.ts
+**/verify-live-schema.ts
+
+# Local SQL inspection files (do not ignore Prisma migrations)
+/migration-check.sql
+/otp-historical-check.sql
+/check-*.sql
+
+# Root-level local diagnostic scripts
+/check_*.cjs
+
+# Employee-service duplicate migration history
+/employee-microservices/employee-service/prisma/migrations/
+
+# Local diagnostic scripts
+/check_*.cjs
+/check_*.sql
+/migration-check.sql
+/otp-historical-check.sql
+
+# Employee-service local inspection and test scripts
+/employee-microservices/employee-service/check-*.ts
+/employee-microservices/employee-service/check-*.cjs
+/employee-microservices/employee-service/inspect-*.ts
+/employee-microservices/employee-service/inspect-*.cjs
+/employee-microservices/employee-service/test-*.ts
+/employee-microservices/employee-service/verify-*.ts
+
+# Local OCR language data (downloaded separately if needed)
+/employee-microservices/employee-service/eng.traineddata
+
+# Duplicate employee-service migration history
+/employee-microservices/employee-service/prisma/migrations/
+
+# Migration recovery backup
+/migration-recovery-backup-20261207/

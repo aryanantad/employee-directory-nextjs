@@ -10,9 +10,10 @@ import jwt, { type JwtPayload } from "jsonwebtoken";
 import multer from "multer";
 import sharp from "sharp";
 import { randomUUID } from "node:crypto";
-import { mkdir, unlink } from "node:fs/promises";
+import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import prisma from "./db.js";
+import { extractOnboardingText } from "./onboarding-ocr.js";
 
 const app = express();
 const PORT = Number(process.env.PORT) || 4002;
@@ -28,7 +29,114 @@ const PROFILE_UPLOAD_DIR = path.resolve(
 );
 
 const MAX_IMAGE_SIZE = 5 * 1024 * 1024;
+// Private onboarding document storage (never served through /uploads)
+const ONBOARDING_STORAGE_DIR = path.resolve(
+  process.env.ONBOARDING_STORAGE_DIR ||
+    path.join(process.cwd(), "private-onboarding-documents"),
+);
 
+const MAX_ONBOARDING_FILE_SIZE = 10 * 1024 * 1024;
+const onboardingOcrBackfillInProgress = new Set<string>();
+
+const onboardingUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_ONBOARDING_FILE_SIZE,
+    files: 5,
+    fields: 5,
+  },
+  fileFilter: (_req, file, callback) => {
+    const allowedTypes = [
+      "application/pdf",
+      "image/jpeg",
+      "image/png",
+    ];
+
+    if (!allowedTypes.includes(file.mimetype)) {
+      callback(new Error("Upload PDF, JPG, or PNG files only."));
+      return;
+    }
+
+    callback(null, true);
+  },
+});
+function getOnboardingFileType(
+  buffer: Buffer,
+): { mimeType: string; extension: string } | null {
+  // PDF signature: %PDF-
+  if (
+    buffer.length >= 5 &&
+    buffer.subarray(0, 5).toString("ascii") === "%PDF-"
+  ) {
+    return {
+      mimeType: "application/pdf",
+      extension: ".pdf",
+    };
+  }
+
+  // JPEG signature
+  if (
+    buffer.length >= 3 &&
+    buffer[0] === 0xff &&
+    buffer[1] === 0xd8 &&
+    buffer[2] === 0xff
+  ) {
+    return {
+      mimeType: "image/jpeg",
+      extension: ".jpg",
+    };
+  }
+
+  // PNG signature
+  if (
+    buffer.length >= 8 &&
+    buffer.subarray(0, 8).equals(
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    )
+  ) {
+    return {
+      mimeType: "image/png",
+      extension: ".png",
+    };
+  }
+
+  return null;
+}
+function handleOnboardingUpload(
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction,
+): void {
+  onboardingUpload.array("files", 5)(
+    req,
+    res,
+    (error: unknown) => {
+      if (!error) {
+        next();
+        return;
+      }
+
+      if (error instanceof multer.MulterError) {
+        const message =
+          error.code === "LIMIT_FILE_SIZE"
+            ? "Each document must be 10 MB or smaller."
+            : error.code === "LIMIT_FILE_COUNT"
+              ? "You can upload a maximum of 5 documents at once."
+              : "Could not receive the uploaded documents.";
+
+        res.status(400).json({ message });
+        return;
+      }
+
+      res.status(400).json({
+        message:
+          error instanceof Error
+            ? error.message
+            : "Could not receive the uploaded documents.",
+      });
+    },
+  );
+}
 type UserRole = "employee" | "manager" | "hr";
 
 interface AuthenticatedUser {
@@ -3256,6 +3364,1132 @@ app.patch(
 
       res.status(500).json({
         message: "Could not review leave request.",
+      });
+    }
+  },
+);
+
+
+// --------------------------------------------------
+// EMPLOYEE ONBOARDING
+// --------------------------------------------------
+
+app.get(
+  "/api/onboarding",
+  requireAuth,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const accessWhere = await getEmployeeAccessWhere(req.user!);
+
+      const employees = await prisma.employee.findMany({
+        where: accessWhere,
+        select: {
+          id: true,
+        },
+      });
+
+      const employeeIds = employees.map((employee) => employee.id);
+
+      if (employeeIds.length === 0) {
+        res.json({ onboardings: [] });
+        return;
+      }
+
+      const onboardings = await prisma.onboarding.findMany({
+        where: {
+          employeeId: {
+            in: employeeIds,
+          },
+        },
+        include: {
+          employee: {
+            select: {
+              id: true,
+              name: true,
+              email: true,
+              role: true,
+              department: true,
+            },
+          },
+          tasks: {
+            orderBy: {
+              sortOrder: "asc",
+            },
+          },
+        },
+        orderBy: {
+          createdAt: "desc",
+        },
+      });
+
+      res.json({ onboardings });
+    } catch (error) {
+      console.error("Could not fetch onboarding records:", error);
+
+      res.status(500).json({
+        message: "Could not fetch onboarding records.",
+      });
+    }
+  },
+);
+
+app.post(
+  "/api/onboarding/submissions",
+  requireAuth,
+  handleOnboardingUpload,
+  async (req: AuthRequest, res: Response) => {
+    const user = req.user!;
+
+    if (user.role !== "employee") {
+      res.status(403).json({
+        message: "Only employees can submit onboarding information.",
+      });
+      return;
+    }
+
+    const category = req.body?.category;
+
+    const taskTitles: Record<string, string> = {
+      personal_info: "Submit personal information",
+      identity_document: "Upload identity documents",
+      educational_certificate: "Submit educational certificates",
+      offer_letter: "Review offer letter",
+    };
+
+    if (
+      typeof category !== "string" ||
+      !Object.prototype.hasOwnProperty.call(taskTitles, category)
+    ) {
+      res.status(400).json({
+        message: "Invalid onboarding submission category.",
+      });
+      return;
+    }
+
+    const files = (req.files as Express.Multer.File[] | undefined) ?? [];
+
+    if (category === "personal_info" && files.length !== 0) {
+      res.status(400).json({
+        message: "Personal information must be submitted without files.",
+      });
+      return;
+    }
+
+    if (category !== "personal_info" && files.length === 0) {
+      res.status(400).json({
+        message: "Please attach at least one document.",
+      });
+      return;
+    }
+
+    if (category === "offer_letter" && files.length !== 1) {
+      res.status(400).json({
+        message: "Please upload exactly one signed offer letter.",
+      });
+      return;
+    }
+
+    let personalData: unknown = null;
+
+    if (category === "personal_info") {
+      try {
+        personalData = JSON.parse(req.body?.data || "");
+      } catch {
+        res.status(400).json({
+          message: "Valid personal information JSON is required.",
+        });
+        return;
+      }
+
+      if (
+        !personalData ||
+        typeof personalData !== "object" ||
+        Array.isArray(personalData)
+      ) {
+        res.status(400).json({
+          message: "Personal information must be a JSON object.",
+        });
+        return;
+      }
+    }
+
+    const employee = await getSignedInEmployee(user.email);
+
+    if (!employee) {
+      res.status(404).json({
+        message: "Active employee record not found.",
+      });
+      return;
+    }
+
+    const savedPaths: string[] = [];
+
+    try {
+      const onboarding = await prisma.onboarding.findUnique({
+        where: {
+          employeeId: employee.id,
+        },
+        include: {
+          tasks: true,
+        },
+      });
+
+      if (!onboarding) {
+        res.status(404).json({
+          message: "Onboarding record not found.",
+        });
+        return;
+      }
+
+      const task = onboarding.tasks.find(
+        (item) => item.title === taskTitles[category],
+      );
+
+      if (!task) {
+        res.status(404).json({
+          message: "The required onboarding task was not found.",
+        });
+        return;
+      }
+
+      const latestSubmission =
+        await prisma.onboardingSubmission.findFirst({
+          where: {
+            taskId: task.id,
+          },
+          orderBy: {
+            version: "desc",
+          },
+          select: {
+            version: true,
+            status: true,
+          },
+        });
+
+      if (
+  latestSubmission &&
+  latestSubmission.status !== "changes_requested"
+) {
+  res.status(409).json({
+    message:
+      latestSubmission.status === "submitted"
+        ? "Your previous submission is still awaiting HR review."
+        : "You can only resubmit after HR requests changes.",
+  });
+  return;
+}
+
+      const version = (latestSubmission?.version ?? 0) + 1;
+
+      const preparedFiles = files.map((file) => {
+        const detected = getOnboardingFileType(file.buffer);
+
+        if (!detected || detected.mimeType !== file.mimetype) {
+          throw new Error(
+            `File type validation failed for ${file.originalname}.`,
+          );
+        }
+
+        return {
+          file,
+          detected,
+          storedFilename: `${randomUUID()}${detected.extension}`,
+          originalFilename: path
+            .basename(file.originalname)
+            .replace(/[\r\n]/g, "")
+            .slice(0, 255),
+        };
+      });
+
+      await mkdir(ONBOARDING_STORAGE_DIR, {
+        recursive: true,
+      });
+
+      for (const item of preparedFiles) {
+        const filePath = path.join(
+          ONBOARDING_STORAGE_DIR,
+          item.storedFilename,
+        );
+
+        await writeFile(filePath, item.file.buffer, {
+          flag: "wx",
+        });
+
+        savedPaths.push(filePath);
+      }
+
+      // OCR is informational only. The OCR utility handles its own errors,
+      // so an OCR failure does not prevent a valid document upload.
+      // Process files sequentially to avoid excessive CPU and memory usage.
+      const ocrResults: Awaited<ReturnType<typeof extractOnboardingText>>[] = [];
+
+      for (const item of preparedFiles) {
+        ocrResults.push(
+          await extractOnboardingText(
+            item.file.buffer,
+            item.detected.mimeType,
+          ),
+        );
+      }
+
+      const submission = await prisma.onboardingSubmission.create({
+        data: {
+          onboardingId: onboarding.id,
+          taskId: task.id,
+          employeeId: employee.id,
+          category,
+          version,
+          status: "submitted",
+          data: personalData as never,
+          employeeComment:
+            typeof req.body?.employeeComment === "string"
+              ? req.body.employeeComment.slice(0, 2000)
+              : null,
+          documents: {
+            create: preparedFiles.map((item, index) => ({
+              originalFilename: item.originalFilename,
+              storedFilename: item.storedFilename,
+              mimeType: item.detected.mimeType,
+              fileSize: item.file.size,
+              ocrStatus: ocrResults[index].status,
+              ocrText: ocrResults[index].text,
+              ocrError: ocrResults[index].error,
+              ocrCompletedAt: ocrResults[index].completedAt,
+            })),
+          },
+        },
+        include: {
+          documents: {
+            select: {
+              id: true,
+              originalFilename: true,
+              mimeType: true,
+              fileSize: true,
+              status: true,
+            },
+          },
+        },
+      });
+
+      res.status(201).json({
+        message: "Onboarding information submitted successfully.",
+        submission,
+      });
+    } catch (error) {
+      await Promise.all(
+        savedPaths.map((filePath) =>
+          unlink(filePath).catch(() => undefined),
+        ),
+      );
+
+      console.error("Onboarding submission failed:", error);
+
+      res.status(400).json({
+        message:
+          error instanceof Error
+            ? error.message
+            : "Could not submit onboarding information.",
+      });
+    }
+  },
+);
+
+app.patch(
+  "/api/onboarding/tasks/:taskId",
+  requireAuth,
+  async (req: AuthRequest, res: Response) => {
+    const taskId = getRouteParam(req.params.taskId);
+
+    if (!taskId || typeof taskId !== "string") {
+      res.status(400).json({
+        message: "Invalid onboarding task ID.",
+      });
+      return;
+    }
+
+    if (req.body?.status !== "completed") {
+      res.status(400).json({
+        message: "Only task completion is supported.",
+      });
+      return;
+    }
+
+    try {
+      const task = await prisma.onboardingTask.findUnique({
+        where: {
+          id: taskId,
+        },
+        include: {
+          onboarding: {
+            select: {
+              id: true,
+              employeeId: true,
+            },
+          },
+        },
+      });
+
+      if (!task) {
+        res.status(404).json({
+          message: "Onboarding task not found.",
+        });
+        return;
+      }
+
+      const accessWhere = await getEmployeeAccessWhere(req.user!);
+
+      const accessibleEmployee = await prisma.employee.findFirst({
+        where: {
+          AND: [
+            {
+              id: task.onboarding.employeeId,
+            },
+            accessWhere,
+          ],
+        },
+        select: {
+          id: true,
+        },
+      });
+
+      if (!accessibleEmployee) {
+        res.status(403).json({
+          message: "You cannot access this employee's onboarding.",
+        });
+        return;
+      }
+
+      if (task.assignedToRole !== req.user!.role) {
+        res.status(403).json({
+          message: `This task is assigned to ${task.assignedToRole}, not your role.`,
+        });
+        return;
+      }
+      const submissionTaskTitles = [
+  "Submit personal information",
+  "Upload identity documents",
+  "Submit educational certificates",
+  "Review offer letter",
+  "Verify employee documents",
+];
+
+if (submissionTaskTitles.includes(task.title)) {
+  res.status(403).json({
+    message:
+      "This task can only be completed through the onboarding submission and HR review process.",
+  });
+  return;
+}
+      if (task.status === "completed") {
+        res.status(409).json({
+          message: "This task has already been completed.",
+        });
+        return;
+      }
+
+      const result = await prisma.$transaction(async (tx) => {
+        const updatedTask = await tx.onboardingTask.updateMany({
+          where: {
+            id: taskId,
+            status: {
+              not: "completed",
+            },
+          },
+          data: {
+            status: "completed",
+            completedAt: new Date(),
+          },
+        });
+
+        if (updatedTask.count !== 1) {
+          throw new Error("TASK_ALREADY_COMPLETED");
+        }
+
+        const requiredTasks = await tx.onboardingTask.findMany({
+          where: {
+            onboardingId: task.onboarding.id,
+            isRequired: true,
+          },
+          select: {
+            status: true,
+          },
+        });
+
+        const allRequiredTasksCompleted =
+          requiredTasks.length > 0 &&
+          requiredTasks.every(
+            (item) => item.status === "completed",
+          );
+
+        const onboarding = await tx.onboarding.update({
+          where: {
+            id: task.onboarding.id,
+          },
+          data: {
+            status: allRequiredTasksCompleted
+              ? "completed"
+              : "in_progress",
+            startedAt: task.completedAt
+              ? undefined
+              : new Date(),
+            completedAt: allRequiredTasksCompleted
+              ? new Date()
+              : null,
+          },
+          include: {
+            employee: {
+              select: {
+                id: true,
+                name: true,
+                email: true,
+              },
+            },
+            tasks: {
+              orderBy: {
+                sortOrder: "asc",
+              },
+            },
+          },
+        });
+
+        return onboarding;
+      });
+
+      res.json({
+        message: "Onboarding task completed successfully.",
+        onboarding: result,
+      });
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message === "TASK_ALREADY_COMPLETED"
+      ) {
+        res.status(409).json({
+          message: "This task has already been completed.",
+        });
+        return;
+      }
+
+      console.error("Could not complete onboarding task:", error);
+
+      res.status(500).json({
+        message: "Could not complete onboarding task.",
+      });
+    }
+  },
+);
+app.get(
+  "/api/onboarding/submissions",
+  requireAuth,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const user = req.user!;
+
+      if (user.role !== "hr" && user.role !== "employee") {
+        res.status(403).json({
+          message: "You cannot access onboarding submissions.",
+        });
+        return;
+      }
+
+      let employeeId: number | undefined;
+
+      if (user.role === "employee") {
+        const employee = await getSignedInEmployee(user.email);
+
+        if (!employee) {
+          res.status(404).json({
+            message: "Active employee record not found.",
+          });
+          return;
+        }
+
+        employeeId = employee.id;
+      }
+
+      const submissions =
+        await prisma.onboardingSubmission.findMany({
+          where:
+            employeeId !== undefined
+              ? { employeeId }
+              : {},
+          orderBy: [
+            { employeeId: "asc" },
+            { category: "asc" },
+            { version: "desc" },
+          ],
+          include: {
+            employee: {
+              select: {
+                id: true,
+                name: true,
+                email: true,
+                department: true,
+              },
+            },
+            task: {
+              select: {
+                title: true,
+              },
+            },
+            documents: {
+              select: {
+                id: true,
+                originalFilename: true,
+                mimeType: true,
+                fileSize: true,
+                status: true,
+                hrComment: true,
+                reviewedAt: true,
+                createdAt: true,
+                ...(user.role === "hr"
+                  ? {
+                      ocrStatus: true,
+                      ocrText: true,
+                      ocrError: true,
+                      ocrCompletedAt: true,
+                    }
+                  : {}),
+              },
+            },
+          },
+        });
+
+      res.json({ submissions });
+    } catch (error) {
+      console.error("Could not retrieve onboarding submissions:", error);
+
+      res.status(500).json({
+        message: "Could not retrieve onboarding submissions.",
+      });
+    }
+  },
+);
+
+// HR-only, repeatable backfill for onboarding documents uploaded before OCR was enabled.
+// Processes a small batch sequentially and changes OCR metadata only.
+app.post(
+  "/api/onboarding/ocr/backfill",
+  requireAuth,
+  requireHR,
+  async (_req: AuthRequest, res: Response) => {
+    const BATCH_SIZE = 10;
+
+    try {
+      const pendingDocuments = await prisma.onboardingDocument.findMany({
+        where: {
+          ocrStatus: "pending",
+        },
+        orderBy: {
+          createdAt: "asc",
+        },
+        take: BATCH_SIZE,
+        select: {
+          id: true,
+          storedFilename: true,
+          mimeType: true,
+        },
+      });
+
+      let completed = 0;
+      let failed = 0;
+      let skipped = 0;
+
+      for (const document of pendingDocuments) {
+        // Prevent duplicate work from overlapping requests in this service process.
+        if (onboardingOcrBackfillInProgress.has(document.id)) {
+          skipped += 1;
+          continue;
+        }
+
+        onboardingOcrBackfillInProgress.add(document.id);
+
+        try {
+          const filePath = path.resolve(
+            ONBOARDING_STORAGE_DIR,
+            document.storedFilename,
+          );
+
+          if (
+            path.dirname(filePath) !==
+            path.resolve(ONBOARDING_STORAGE_DIR)
+          ) {
+            throw new Error("Invalid document storage path.");
+          }
+
+          const buffer = await readFile(filePath);
+          const result = await extractOnboardingText(
+            buffer,
+            document.mimeType,
+          );
+
+          await prisma.onboardingDocument.update({
+            where: { id: document.id },
+            data: {
+              ocrStatus: result.status,
+              ocrText: result.text,
+              ocrError: result.error,
+              ocrCompletedAt: result.completedAt,
+            },
+          });
+
+          if (result.status === "completed") {
+            completed += 1;
+          } else {
+            failed += 1;
+          }
+        } catch (error) {
+          const message =
+            error instanceof Error
+              ? error.message.slice(0, 1000)
+              : "Could not process this stored document.";
+
+          await prisma.onboardingDocument.update({
+            where: { id: document.id },
+            data: {
+              ocrStatus: "failed",
+              ocrText: null,
+              ocrError: message,
+              ocrCompletedAt: new Date(),
+            },
+          });
+
+          failed += 1;
+          console.error(
+            `OCR backfill failed for onboarding document ${document.id}:`,
+            error,
+          );
+        } finally {
+          onboardingOcrBackfillInProgress.delete(document.id);
+        }
+      }
+
+      const remaining = await prisma.onboardingDocument.count({
+        where: {
+          ocrStatus: "pending",
+        },
+      });
+
+      res.json({
+        message: "OCR backfill batch finished.",
+        processed: completed + failed,
+        completed,
+        failed,
+        skipped,
+        remaining,
+        batchSize: BATCH_SIZE,
+      });
+    } catch (error) {
+      console.error("Could not run onboarding OCR backfill:", error);
+
+      res.status(500).json({
+        message: "Could not run onboarding OCR backfill.",
+      });
+    }
+  },
+);
+
+app.patch(
+  "/api/onboarding/documents/:documentId/review",
+  requireAuth,
+  requireHR,
+  async (req: AuthRequest, res: Response) => {
+    const documentId = getRouteParam(req.params.documentId);
+    const status = req.body?.status;
+    const comment =
+      typeof req.body?.comment === "string"
+        ? req.body.comment.trim()
+        : "";
+
+    if (!documentId || typeof documentId !== "string") {
+      res.status(400).json({
+        message: "Invalid document ID.",
+      });
+      return;
+    }
+
+    if (
+      status !== "approved" &&
+      status !== "changes_requested"
+    ) {
+      res.status(400).json({
+        message: "Review status must be approved or changes_requested.",
+      });
+      return;
+    }
+
+    if (status === "changes_requested" && !comment) {
+      res.status(400).json({
+        message: "A comment is required when requesting changes.",
+      });
+      return;
+    }
+
+    try {
+      const result = await prisma.$transaction(async (tx) => {
+        const document =
+          await tx.onboardingDocument.findUnique({
+            where: { id: documentId },
+            include: {
+              submission: {
+                include: {
+                  documents: true,
+                },
+              },
+            },
+          });
+
+        if (!document) {
+          throw new Error("DOCUMENT_NOT_FOUND");
+        }
+
+        if (document.status !== "submitted") {
+          throw new Error("DOCUMENT_ALREADY_REVIEWED");
+        }
+
+        await tx.onboardingDocument.update({
+          where: { id: documentId },
+          data: {
+            status,
+            hrComment: comment || null,
+            reviewedBy: req.user!.email,
+            reviewedAt: new Date(),
+          },
+        });
+
+        const updatedDocuments =
+          await tx.onboardingDocument.findMany({
+            where: {
+              submissionId: document.submissionId,
+            },
+            select: {
+              status: true,
+            },
+          });
+
+        const submissionStatus = updatedDocuments.some(
+          (item) => item.status === "changes_requested",
+        )
+          ? "changes_requested"
+          : updatedDocuments.every(
+                (item) => item.status === "approved",
+              )
+            ? "approved"
+            : "submitted";
+
+        const updatedSubmission =
+          await tx.onboardingSubmission.update({
+            where: {
+              id: document.submissionId,
+            },
+            data: {
+              status: submissionStatus,
+            },
+            include: {
+              documents: {
+                select: {
+                  id: true,
+                  originalFilename: true,
+                  status: true,
+                  hrComment: true,
+                  reviewedBy: true,
+                  reviewedAt: true,
+                },
+              },
+            },
+          });
+
+        if (submissionStatus === "approved") {
+          await tx.onboardingTask.update({
+            where: {
+              id: document.submission.taskId,
+            },
+            data: {
+              status: "completed",
+              completedAt: new Date(),
+            },
+          });
+        }
+
+        return updatedSubmission;
+      });
+
+      res.json({
+        message:
+          status === "approved"
+            ? "Document approved successfully."
+            : "Changes requested successfully.",
+        submission: result,
+      });
+    } catch (error) {
+      if (error instanceof Error) {
+        if (error.message === "DOCUMENT_NOT_FOUND") {
+          res.status(404).json({
+            message: "Document not found.",
+          });
+          return;
+        }
+
+        if (error.message === "DOCUMENT_ALREADY_REVIEWED") {
+          res.status(409).json({
+            message: "This document has already been reviewed.",
+          });
+          return;
+        }
+      }
+
+      console.error("Could not review onboarding document:", error);
+
+      res.status(500).json({
+        message: "Could not review onboarding document.",
+      });
+    }
+  },
+);
+
+
+app.patch(
+  "/api/onboarding/submissions/:submissionId/review",
+  requireAuth,
+  requireHR,
+  async (req: AuthRequest, res: Response) => {
+    const submissionId = getRouteParam(req.params.submissionId);
+    const status = req.body?.status;
+    const comment =
+      typeof req.body?.comment === "string"
+        ? req.body.comment.trim()
+        : "";
+
+    if (!submissionId) {
+      res.status(400).json({
+        message: "Invalid submission ID.",
+      });
+      return;
+    }
+
+    if (
+      status !== "approved" &&
+      status !== "changes_requested"
+    ) {
+      res.status(400).json({
+        message: "Review status must be approved or changes_requested.",
+      });
+      return;
+    }
+
+    if (status === "changes_requested" && !comment) {
+      res.status(400).json({
+        message: "A comment is required when requesting changes.",
+      });
+      return;
+    }
+
+    try {
+      const result = await prisma.$transaction(async (tx) => {
+        const submission =
+          await tx.onboardingSubmission.findUnique({
+            where: { id: submissionId },
+            include: {
+              documents: true,
+            },
+          });
+
+        if (!submission) {
+          throw new Error("SUBMISSION_NOT_FOUND");
+        }
+
+        if (submission.category !== "personal_info") {
+          throw new Error("NOT_PERSONAL_INFORMATION");
+        }
+
+        if (submission.status !== "submitted") {
+          throw new Error("SUBMISSION_ALREADY_REVIEWED");
+        }
+
+        const updatedSubmission =
+          await tx.onboardingSubmission.update({
+            where: { id: submissionId },
+            data: {
+              status,
+              employeeComment:
+                status === "changes_requested"
+                  ? comment.slice(0, 2000)
+                  : submission.employeeComment,
+            },
+            include: {
+              employee: {
+                select: {
+                  id: true,
+                  name: true,
+                  email: true,
+                },
+              },
+              documents: true,
+            },
+          });
+
+        if (status === "approved") {
+          await tx.onboardingTask.update({
+            where: {
+              id: submission.taskId,
+            },
+            data: {
+              status: "completed",
+              completedAt: new Date(),
+            },
+          });
+        }
+
+        return updatedSubmission;
+      });
+
+      res.json({
+        message:
+          status === "approved"
+            ? "Personal information approved successfully."
+            : "Changes requested for personal information.",
+        submission: result,
+      });
+    } catch (error) {
+      if (error instanceof Error) {
+        if (error.message === "SUBMISSION_NOT_FOUND") {
+          res.status(404).json({
+            message: "Submission not found.",
+          });
+          return;
+        }
+
+        if (error.message === "NOT_PERSONAL_INFORMATION") {
+          res.status(400).json({
+            message: "This endpoint is only for personal information.",
+          });
+          return;
+        }
+
+        if (error.message === "SUBMISSION_ALREADY_REVIEWED") {
+          res.status(409).json({
+            message: "This submission has already been reviewed.",
+          });
+          return;
+        }
+      }
+
+      console.error(
+        "Could not review personal information:",
+        error,
+      );
+
+      res.status(500).json({
+        message: "Could not review personal information.",
+      });
+    }
+  },
+);
+
+
+app.get(
+  "/api/onboarding/documents/:documentId/download",
+  requireAuth,
+  async (req: AuthRequest, res: Response) => {
+    const documentId = getRouteParam(req.params.documentId);
+    const user = req.user!;
+
+    if (user.role !== "hr" && user.role !== "employee") {
+      res.status(403).json({
+        message: "You cannot access onboarding documents.",
+      });
+      return;
+    }
+
+    if (!documentId) {
+      res.status(400).json({
+        message: "Invalid document ID.",
+      });
+      return;
+    }
+
+    try {
+      const document =
+        await prisma.onboardingDocument.findUnique({
+          where: { id: documentId },
+          include: {
+            submission: {
+              select: {
+                employeeId: true,
+              },
+            },
+          },
+        });
+
+      if (!document) {
+        res.status(404).json({
+          message: "Document not found.",
+        });
+        return;
+      }
+
+      if (user.role === "employee") {
+        const employee = await getSignedInEmployee(user.email);
+
+        if (!employee) {
+          res.status(404).json({
+            message: "Active employee record not found.",
+          });
+          return;
+        }
+
+        if (employee.id !== document.submission.employeeId) {
+          res.status(403).json({
+            message: "You can only download your own documents.",
+          });
+          return;
+        }
+      }
+
+      const filePath = path.resolve(
+        ONBOARDING_STORAGE_DIR,
+        document.storedFilename,
+      );
+
+      if (
+        path.dirname(filePath) !==
+        path.resolve(ONBOARDING_STORAGE_DIR)
+      ) {
+        res.status(400).json({
+          message: "Invalid document storage path.",
+        });
+        return;
+      }
+
+      const fileBuffer = await readFile(filePath);
+
+      res.setHeader("Content-Type", document.mimeType);
+      res.setHeader(
+        "Content-Disposition",
+        `attachment; filename*=UTF-8''${encodeURIComponent(
+          document.originalFilename,
+        )}`,
+      );
+      res.setHeader("Content-Length", fileBuffer.length);
+      res.setHeader("X-Content-Type-Options", "nosniff");
+
+      res.send(fileBuffer);
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        "code" in error &&
+        error.code === "ENOENT"
+      ) {
+        res.status(404).json({
+          message: "Stored document file not found.",
+        });
+        return;
+      }
+
+      console.error("Could not download onboarding document:", error);
+
+      res.status(500).json({
+        message: "Could not download onboarding document.",
       });
     }
   },

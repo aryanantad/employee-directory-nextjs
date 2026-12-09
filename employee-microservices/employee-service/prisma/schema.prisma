@@ -28,9 +28,10 @@ model Employee {
   memberships       TeamMembership[] @relation("EmployeeTeamMemberships")
   ledTeams          Team[]            @relation("TeamLeader")
   attendanceRecords AttendanceRecord[]
-  leaveRequests     LeaveRequest[]   @relation("LeaveRequester")
-  reviewedLeaves    LeaveRequest[]   @relation("LeaveReviewer")
+  leaveRequests     LeaveRequest[]    @relation("LeaveRequester")
+  reviewedLeaves    LeaveRequest[]    @relation("LeaveReviewer")
   onboarding        Onboarding?
+  onboardingSubmissions OnboardingSubmission[]
 
   @@index([managerId])
   @@map("employee")
@@ -62,7 +63,7 @@ model AuthSession {
 
 model RefreshToken {
   id                  String    @id @default(cuid())
-  tokenHash           String    @unique
+  tokenHash           String   @unique
   email               String
   expiresAt           DateTime
   revokedAt           DateTime?
@@ -174,8 +175,9 @@ model Onboarding {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  employee Employee         @relation(fields: [employeeId], references: [id], onDelete: Cascade)
-  tasks    OnboardingTask[]
+  employee   Employee                @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  tasks      OnboardingTask[]
+  submissions OnboardingSubmission[]
 }
 
 model OnboardingTask {
@@ -191,8 +193,55 @@ model OnboardingTask {
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
-  onboarding Onboarding @relation(fields: [onboardingId], references: [id], onDelete: Cascade)
+  onboarding  Onboarding              @relation(fields: [onboardingId], references: [id], onDelete: Cascade)
+  submissions OnboardingSubmission[]
 
   @@index([onboardingId, status])
   @@index([assignedToRole, status])
+}
+
+model OnboardingSubmission {
+  id              String   @id @default(cuid())
+  onboardingId    String
+  taskId          String
+  employeeId      Int
+  category        String
+  version         Int      @default(1)
+  status          String   @default("submitted")
+  data            Json?
+  employeeComment String?
+  submittedAt     DateTime @default(now())
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  onboarding Onboarding             @relation(fields: [onboardingId], references: [id], onDelete: Cascade)
+  task       OnboardingTask         @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  employee   Employee               @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  documents  OnboardingDocument[]
+
+  @@unique([taskId, version])
+  @@index([employeeId, category, status])
+  @@index([onboardingId, status])
+}
+
+model OnboardingDocument {
+  id               String   @id @default(cuid())
+  submissionId     String
+  originalFilename String
+  storedFilename   String   @unique
+  mimeType         String
+  fileSize         Int
+  status           String   @default("submitted")
+  hrComment        String?
+  reviewedBy       String?
+  reviewedAt       DateTime?
+  ocrStatus        String   @default("pending")
+  ocrText          String?
+  ocrError         String?
+  ocrCompletedAt   DateTime?
+  createdAt        DateTime @default(now())
+
+  submission OnboardingSubmission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
+
+  @@index([submissionId, status])
 }
